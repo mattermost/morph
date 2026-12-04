@@ -50,13 +50,14 @@ func (pg *Postgres) NewMutex(key string, logger drivers.Logger) (drivers.Locker,
 	ctx, cancel := context.WithTimeout(context.Background(), drivers.TTL)
 	defer cancel()
 
-	conn, err := pg.db.Conn(context.Background())
+	conn, err := pg.db.Conn(ctx)
 	if err != nil {
 		return nil, err
 	}
 
 	createTableIfNotExistsQuery := fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s (id varchar(64) PRIMARY KEY, expireat bigint);", drivers.MutexTableName)
 	if _, err = conn.ExecContext(ctx, createTableIfNotExistsQuery); err != nil {
+		_ = conn.Close()
 		return nil, err
 	}
 
@@ -132,7 +133,7 @@ func (m *Mutex) releaseLock(ctx context.Context, t time.Time) error {
 
 func (m *Mutex) getExpireAt(tx *sql.Tx) (int64, error) {
 	var expireAt int64
-	query := fmt.Sprintf("SELECT expireat FROM %s WHERE id = $1", drivers.MutexTableName)
+	query := fmt.Sprintf("SELECT expireat FROM %s WHERE id = $1 FOR UPDATE", drivers.MutexTableName)
 	err := tx.QueryRow(query, m.key).Scan(&expireAt)
 	if err != nil {
 		return -1, fmt.Errorf("failed to fetch mutex from db: %w", err)
@@ -149,14 +150,12 @@ func (m *Mutex) refreshLock(ctx context.Context) error {
 	}
 	defer m.finalizeTx(tx)
 
-	e, err := m.getExpireAt(tx)
-	if err != nil {
+	if _, err = m.getExpireAt(tx); err != nil {
 		return err
 	}
 
-	tmp := time.Unix(e, 0)
 	query := fmt.Sprintf("UPDATE %s SET expireat = $1 WHERE id = $2", drivers.MutexTableName)
-	if err = executeTx(tx, query, tmp.Add(drivers.TTL).Unix(), m.key); err != nil {
+	if err = executeTx(tx, query, time.Now().Add(drivers.TTL).Unix(), m.key); err != nil {
 		return err
 	}
 
@@ -179,6 +178,7 @@ func (m *Mutex) Lock(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
+			_ = m.conn.Close()
 			return ctx.Err()
 		case <-time.After(waitInterval):
 		}
