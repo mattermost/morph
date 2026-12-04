@@ -23,15 +23,24 @@ func TestEngineAcquiresLock(t *testing.T) {
 	require.NoError(t, err)
 
 	engine, err := morph.New(context.Background(), driver, nil, morph.WithLock("engine-lock-test"))
+	if err != nil {
+		_ = driver.Close()
+	}
 	require.NoError(t, err)
-	defer engine.Close()
 
 	db, err := sql.Open("postgres", connURL)
 	require.NoError(t, err)
 	defer db.Close()
 
-	var held bool
-	err = db.QueryRow("SELECT EXISTS (SELECT 1 FROM db_lock WHERE id = 'engine-lock-test')").Scan(&held)
-	require.NoError(t, err)
-	require.True(t, held, "morph.New should hold the lock")
+	lockHeld := func() bool {
+		var held bool
+		err := db.QueryRow("SELECT EXISTS (SELECT 1 FROM db_lock WHERE id = 'engine-lock-test')").Scan(&held)
+		require.NoError(t, err)
+		return held
+	}
+
+	require.True(t, lockHeld(), "morph.New should hold the lock")
+
+	require.NoError(t, engine.Close())
+	require.False(t, lockHeld(), "Close should release the lock")
 }

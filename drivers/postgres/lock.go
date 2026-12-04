@@ -50,13 +50,14 @@ func (pg *Postgres) NewMutex(key string, logger drivers.Logger) (drivers.Locker,
 	ctx, cancel := context.WithTimeout(context.Background(), drivers.TTL)
 	defer cancel()
 
-	conn, err := pg.db.Conn(context.Background())
+	conn, err := pg.db.Conn(ctx)
 	if err != nil {
 		return nil, err
 	}
 
 	createTableIfNotExistsQuery := fmt.Sprintf("CREATE TABLE IF NOT EXISTS %s (id varchar(64) PRIMARY KEY, expireat bigint);", drivers.MutexTableName)
 	if _, err = conn.ExecContext(ctx, createTableIfNotExistsQuery); err != nil {
+		_ = conn.Close()
 		return nil, err
 	}
 
@@ -108,7 +109,7 @@ func (m *Mutex) releaseLock(ctx context.Context, t time.Time) error {
 	}
 	defer m.finalizeTx(tx)
 
-	e, err := m.getExpireAt(tx)
+	e, err := m.getExpireAt(ctx, tx)
 	if err != nil {
 		return err
 	}
@@ -118,7 +119,7 @@ func (m *Mutex) releaseLock(ctx context.Context, t time.Time) error {
 	}
 
 	query := fmt.Sprintf("UPDATE %s SET expireat = $1 WHERE id = $2", drivers.MutexTableName)
-	if err = executeTx(tx, query, t.Add(drivers.TTL).Unix(), m.key); err != nil {
+	if err = executeTx(ctx, tx, query, t.Add(drivers.TTL).Unix(), m.key); err != nil {
 		return err
 	}
 
@@ -130,10 +131,10 @@ func (m *Mutex) releaseLock(ctx context.Context, t time.Time) error {
 	return nil
 }
 
-func (m *Mutex) getExpireAt(tx *sql.Tx) (int64, error) {
+func (m *Mutex) getExpireAt(ctx context.Context, tx *sql.Tx) (int64, error) {
 	var expireAt int64
-	query := fmt.Sprintf("SELECT expireat FROM %s WHERE id = $1", drivers.MutexTableName)
-	err := tx.QueryRow(query, m.key).Scan(&expireAt)
+	query := fmt.Sprintf("SELECT expireat FROM %s WHERE id = $1 FOR UPDATE", drivers.MutexTableName)
+	err := tx.QueryRowContext(ctx, query, m.key).Scan(&expireAt)
 	if err != nil {
 		return -1, fmt.Errorf("failed to fetch mutex from db: %w", err)
 	}
@@ -143,20 +144,21 @@ func (m *Mutex) getExpireAt(tx *sql.Tx) (int64, error) {
 
 // refreshLock rewrites the lock key value with a new expiry, returning nil only if successful.
 func (m *Mutex) refreshLock(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, drivers.RefreshInterval)
+	defer cancel()
+
 	tx, err := m.conn.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer m.finalizeTx(tx)
 
-	e, err := m.getExpireAt(tx)
-	if err != nil {
+	if _, err = m.getExpireAt(ctx, tx); err != nil {
 		return err
 	}
 
-	tmp := time.Unix(e, 0)
 	query := fmt.Sprintf("UPDATE %s SET expireat = $1 WHERE id = $2", drivers.MutexTableName)
-	if err = executeTx(tx, query, tmp.Add(drivers.TTL).Unix(), m.key); err != nil {
+	if err = executeTx(ctx, tx, query, time.Now().Add(drivers.TTL).Unix(), m.key); err != nil {
 		return err
 	}
 
@@ -179,6 +181,7 @@ func (m *Mutex) Lock(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
+			_ = m.conn.Close()
 			return ctx.Err()
 		case <-time.After(waitInterval):
 		}
@@ -195,15 +198,19 @@ func (m *Mutex) Lock(ctx context.Context) error {
 
 	stop := make(chan bool)
 	done := make(chan bool)
+	// The refresh must outlive the caller's context: it is only meant to bound lock
+	// acquisition, and the lock has to stay alive until Unlock.
+	refreshCtx := context.WithoutCancel(ctx)
 	go func() {
 		defer close(done)
 		t := time.NewTicker(drivers.RefreshInterval)
+		defer t.Stop()
 		for {
 			select {
 			case <-t.C:
-				err := m.refreshLock(ctx)
-				if err != nil {
-					return
+				// Keep trying on errors: giving up would let the lock expire while it's held.
+				if err := m.refreshLock(refreshCtx); err != nil {
+					m.logger.Printf("Failed to refresh lock: %v\n", err)
 				}
 			case <-stop:
 				return
@@ -242,8 +249,8 @@ func (m *Mutex) Unlock() error {
 	return err
 }
 
-func executeTx(tx *sql.Tx, query string, args ...interface{}) error {
-	if _, err := tx.Exec(query, args...); err != nil {
+func executeTx(ctx context.Context, tx *sql.Tx, query string, args ...interface{}) error {
+	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
 		return err
 	}
 

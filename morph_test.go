@@ -303,6 +303,12 @@ func TestOppositeMigrations(t *testing.T) {
 	})
 }
 
+func TestNewWithLockRequiresLockableDriver(t *testing.T) {
+	_, err := New(context.Background(), &testDriver{}, &basicSource{}, WithLock("test-lock"))
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "does not support locking")
+}
+
 func TestGeneratePlan(t *testing.T) {
 	h := newTestHelper(t).CreateBasicMigrations(t)
 	defer h.Teardown(t)

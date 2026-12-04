@@ -90,9 +90,9 @@ func SetDryRun(enable bool) EngineOption {
 }
 
 // New creates a new instance of the migrations engine from an existing db instance and a migrations source.
-// If the driver implements the Lockable interface, it will also wait until it has acquired a lock.
-// The context is propagated to the drivers lock method (if the driver implements divers.Locker interface) and
-// it can be used to cancel the lock acquisition.
+// If WithLock is set, it waits until it has acquired the lock, and returns an error if the driver
+// does not implement the drivers.Lockable interface.
+// The context is propagated to the lock method and it can be used to cancel the lock acquisition.
 func New(ctx context.Context, driver drivers.Driver, source sources.Source, options ...EngineOption) (*Morph, error) {
 	engine := &Morph{
 		config: &Config{
@@ -114,7 +114,12 @@ func New(ctx context.Context, driver drivers.Driver, source sources.Source, opti
 		return nil, err
 	}
 
-	if impl, ok := driver.(drivers.Lockable); ok && engine.config.LockKey != "" {
+	if engine.config.LockKey != "" {
+		impl, ok := driver.(drivers.Lockable)
+		if !ok {
+			return nil, fmt.Errorf("driver %T does not support locking", driver)
+		}
+
 		mx, err := impl.NewMutex(engine.config.LockKey, engine.config.Logger)
 		if err != nil {
 			return nil, err
@@ -132,14 +137,16 @@ func New(ctx context.Context, driver drivers.Driver, source sources.Source, opti
 
 // Close closes the underlying database connection of the engine.
 func (m *Morph) Close() error {
+	var unlockErr error
 	if m.mutex != nil {
-		err := m.mutex.Unlock()
-		if err != nil {
-			return err
-		}
+		unlockErr = m.mutex.Unlock()
 	}
 
-	return m.driver.Close()
+	if err := m.driver.Close(); err != nil {
+		return err
+	}
+
+	return unlockErr
 }
 
 func (m *Morph) apply(migration *models.Migration, saveVersion, dryRun bool) error {
