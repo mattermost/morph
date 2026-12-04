@@ -195,15 +195,19 @@ func (m *Mutex) Lock(ctx context.Context) error {
 
 	stop := make(chan bool)
 	done := make(chan bool)
+	// The refresh must outlive the caller's context: it is only meant to bound lock
+	// acquisition, and the lock has to stay alive until Unlock.
+	refreshCtx := context.WithoutCancel(ctx)
 	go func() {
 		defer close(done)
 		t := time.NewTicker(drivers.RefreshInterval)
+		defer t.Stop()
 		for {
 			select {
 			case <-t.C:
-				err := m.refreshLock(ctx)
-				if err != nil {
-					return
+				// Keep trying on errors: giving up would let the lock expire while it's held.
+				if err := m.refreshLock(refreshCtx); err != nil {
+					m.logger.Printf("Failed to refresh lock: %v\n", err)
 				}
 			case <-stop:
 				return
