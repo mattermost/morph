@@ -109,7 +109,7 @@ func (m *Mutex) releaseLock(ctx context.Context, t time.Time) error {
 	}
 	defer m.finalizeTx(tx)
 
-	e, err := m.getExpireAt(ctx, tx)
+	e, err := m.getExpireAt(tx)
 	if err != nil {
 		return err
 	}
@@ -119,7 +119,7 @@ func (m *Mutex) releaseLock(ctx context.Context, t time.Time) error {
 	}
 
 	query := fmt.Sprintf("UPDATE %s SET ExpireAt = ? WHERE Id = ?", drivers.MutexTableName)
-	if err = executeTx(ctx, tx, query, t.Add(drivers.TTL).Unix(), m.key); err != nil {
+	if err = executeTx(tx, query, t.Add(drivers.TTL).Unix(), m.key); err != nil {
 		return err
 	}
 
@@ -131,10 +131,10 @@ func (m *Mutex) releaseLock(ctx context.Context, t time.Time) error {
 	return nil
 }
 
-func (m *Mutex) getExpireAt(ctx context.Context, tx *sql.Tx) (int64, error) {
+func (m *Mutex) getExpireAt(tx *sql.Tx) (int64, error) {
 	var expireAt int64
 	query := fmt.Sprintf("SELECT ExpireAt FROM %s WHERE Id = ? FOR UPDATE", drivers.MutexTableName)
-	err := tx.QueryRowContext(ctx, query, m.key).Scan(&expireAt)
+	err := tx.QueryRow(query, m.key).Scan(&expireAt)
 	if err != nil {
 		return -1, fmt.Errorf("failed to fetch mutex from db: %w", err)
 	}
@@ -144,21 +144,18 @@ func (m *Mutex) getExpireAt(ctx context.Context, tx *sql.Tx) (int64, error) {
 
 // refreshLock rewrites the lock key value with a new expiry, returning nil only if successful.
 func (m *Mutex) refreshLock(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, drivers.RefreshInterval)
-	defer cancel()
-
 	tx, err := m.conn.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer m.finalizeTx(tx)
 
-	if _, err = m.getExpireAt(ctx, tx); err != nil {
+	if _, err = m.getExpireAt(tx); err != nil {
 		return err
 	}
 
 	query := fmt.Sprintf("UPDATE %s SET ExpireAt = ? WHERE Id = ?", drivers.MutexTableName)
-	if err = executeTx(ctx, tx, query, time.Now().Add(drivers.TTL).Unix(), m.key); err != nil {
+	if err = executeTx(tx, query, time.Now().Add(drivers.TTL).Unix(), m.key); err != nil {
 		return err
 	}
 
@@ -249,8 +246,8 @@ func (m *Mutex) Unlock() error {
 	return err
 }
 
-func executeTx(ctx context.Context, tx *sql.Tx, query string, args ...interface{}) error {
-	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+func executeTx(tx *sql.Tx, query string, args ...interface{}) error {
+	if _, err := tx.Exec(query, args...); err != nil {
 		return err
 	}
 
