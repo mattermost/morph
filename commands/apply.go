@@ -186,11 +186,18 @@ func parseEngineFlags(cmd *cobra.Command) []morph.EngineOption {
 	tableName, _ := cmd.Flags().GetString("migrations-table")
 	mutexKey, _ := cmd.Flags().GetString("lock-key")
 	dryRun, _ := cmd.Flags().GetBool("dry-run")
+	driverName, _ := cmd.Flags().GetString("driver")
 
-	return []morph.EngineOption{
+	options := []morph.EngineOption{
 		morph.SetMigrationTableName(tableName),
 		morph.SetStatementTimeoutInSeconds(timeout),
-		morph.WithLock(mutexKey),
 		morph.SetDryRun(dryRun),
 	}
+
+	// The sqlite driver doesn't support locking.
+	if driverName != "sqlite" {
+		options = append(options, morph.WithLock(mutexKey))
+	}
+
+	return options
 }
