@@ -23,9 +23,6 @@ func TestEngineAcquiresLock(t *testing.T) {
 	require.NoError(t, err)
 
 	engine, err := morph.New(context.Background(), driver, nil, morph.WithLock("engine-lock-test"))
-	if err != nil {
-		_ = driver.Close()
-	}
 	require.NoError(t, err)
 
 	db, err := sql.Open("postgres", connURL)

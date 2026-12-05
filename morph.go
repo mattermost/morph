@@ -137,16 +137,14 @@ func New(ctx context.Context, driver drivers.Driver, source sources.Source, opti
 
 // Close closes the underlying database connection of the engine.
 func (m *Morph) Close() error {
-	var unlockErr error
 	if m.mutex != nil {
-		unlockErr = m.mutex.Unlock()
+		err := m.mutex.Unlock()
+		if err != nil {
+			return err
+		}
 	}
 
-	if err := m.driver.Close(); err != nil {
-		return err
-	}
-
-	return unlockErr
+	return m.driver.Close()
 }
 
 func (m *Morph) apply(migration *models.Migration, saveVersion, dryRun bool) error {
