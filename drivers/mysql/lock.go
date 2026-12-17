@@ -86,8 +86,14 @@ func (m *Mutex) tryLock(ctx context.Context) (bool, error) {
 		err2 := m.releaseLock(ctx, now)
 		if err2 == nil { // lock has been released due to expiration
 			return true, nil
-		} else {
-			m.logger.Printf("Failed to release lock: %v", err2)
+		}
+		m.logger.Printf("Failed to release lock: %v", err2)
+
+		if errors.Is(err2, errLockNotExpired) {
+			// Another instance holds the lock. releaseLock can take it over once it
+			// expires, even if the INSERT can never succeed: don't wrap err, so that
+			// Lock keeps retrying.
+			return false, fmt.Errorf("failed to lock mutex: %v", err)
 		}
 
 		return false, fmt.Errorf("failed to lock mutex: %w", err)
@@ -100,6 +106,10 @@ func (m *Mutex) tryLock(ctx context.Context) (bool, error) {
 
 	return true, nil
 }
+
+// errLockNotExpired is returned by releaseLock when another instance holds an
+// unexpired lock.
+var errLockNotExpired = errors.New("could not release the lock")
 
 func (m *Mutex) releaseLock(ctx context.Context, t time.Time) error {
 	tx, err := m.conn.BeginTx(ctx, nil)
@@ -114,7 +124,7 @@ func (m *Mutex) releaseLock(ctx context.Context, t time.Time) error {
 	}
 
 	if t.Unix() < e {
-		return errors.New("could not release the lock")
+		return errLockNotExpired
 	}
 
 	query := fmt.Sprintf("UPDATE %s SET ExpireAt = ? WHERE Id = ?", drivers.MutexTableName)
@@ -184,6 +194,10 @@ func (m *Mutex) Lock(ctx context.Context) error {
 		}
 
 		ok, err := m.tryLock(ctx)
+		if isPermanentLockError(err) {
+			_ = m.conn.Close()
+			return fmt.Errorf("failed to acquire lock %q: %w", m.key, err)
+		}
 		if err != nil || !ok {
 			m.logger.Printf("Failed to acquire lock. Trying again: %v\n", err)
 			waitInterval = drivers.NextWaitInterval(waitInterval, err)
@@ -240,6 +254,26 @@ func (m *Mutex) Unlock() error {
 	query := fmt.Sprintf("DELETE FROM %s WHERE Id = ?", drivers.MutexTableName)
 	_, err := m.conn.ExecContext(context.Background(), query, m.key)
 	return err
+}
+
+// isPermanentLockError reports whether err means that the lock can never be
+// acquired, however long Lock retries: the database user may not write to the
+// lock table. A read-only server is not permanent: it can become writable
+// during a failover while Lock retries.
+func isPermanentLockError(err error) bool {
+	var mysqlErr *ms.MySQLError
+	if !errors.As(err, &mysqlErr) {
+		return false
+	}
+
+	switch mysqlErr.Number {
+	case 1044, // ER_DBACCESS_DENIED_ERROR
+		1142, // ER_TABLEACCESS_DENIED_ERROR
+		1146: // ER_NO_SUCH_TABLE
+		return true
+	}
+
+	return false
 }
 
 func executeTx(tx *sql.Tx, query string, args ...interface{}) error {

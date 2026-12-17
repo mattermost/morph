@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lib/pq"
 	"github.com/mattermost/morph/drivers"
 	"github.com/mattermost/morph/models"
 	"github.com/pkg/errors"
@@ -485,5 +486,81 @@ func (suite *PostgresTestSuite) TestLock() {
 			suite.Require().Fail("should have wait and release the lock")
 		case <-done:
 		}
+	})
+}
+
+func (suite *PostgresTestSuite) TestLockWithoutInsertPrivilege() {
+	adminDriver, teardown := suite.InitializeDriver(testConnURL)
+	defer teardown()
+
+	logger := log.New(os.Stderr, "", 0)
+	ctx := context.Background()
+
+	const role = "morph_noinsert"
+	_, err := adminDriver.conn.ExecContext(ctx, fmt.Sprintf("DROP ROLE IF EXISTS %s", role))
+	suite.Require().NoError(err)
+	_, err = adminDriver.conn.ExecContext(ctx, fmt.Sprintf("CREATE ROLE %s LOGIN PASSWORD '%s'", role, role))
+	suite.Require().NoError(err)
+	defer func() {
+		_, err := adminDriver.conn.ExecContext(ctx, fmt.Sprintf("DROP OWNED BY %s", role))
+		suite.Require().NoError(err)
+		_, err = adminDriver.conn.ExecContext(ctx, fmt.Sprintf("DROP ROLE %s", role))
+		suite.Require().NoError(err)
+	}()
+
+	// NewMutex creates the lock table.
+	_, err = adminDriver.NewMutex("test-lock-key", logger)
+	suite.Require().NoError(err)
+
+	for _, stmt := range []string{
+		fmt.Sprintf("GRANT USAGE, CREATE ON SCHEMA public TO %s", role),
+		fmt.Sprintf("GRANT SELECT, UPDATE, DELETE ON %s TO %s", drivers.MutexTableName, role),
+	} {
+		_, err = adminDriver.conn.ExecContext(ctx, stmt)
+		suite.Require().NoError(err)
+	}
+
+	roleDriver, roleTeardown := suite.InitializeDriver(fmt.Sprintf("postgres://%s:%s@localhost:6432/%s?sslmode=disable", role, role, databaseName))
+	defer roleTeardown()
+
+	suite.T().Run("should fail fast instead of retrying forever", func(t *testing.T) {
+		mx, err := roleDriver.NewMutex("test-lock-key", logger)
+		suite.Require().NoError(err)
+
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+
+		err = mx.Lock(ctx)
+
+		var pqErr *pq.Error
+		suite.Require().True(errors.As(err, &pqErr), "Lock should return the database error: %v", err)
+		suite.Require().Equal(pq.ErrorCode("42501"), pqErr.Code)
+	})
+
+	suite.T().Run("should still take over an expired lock", func(t *testing.T) {
+		query := fmt.Sprintf("INSERT INTO %s (id, expireat) VALUES ($1, $2)", drivers.MutexTableName)
+		_, err := adminDriver.conn.ExecContext(ctx, query, "test-lock-key", 1)
+		suite.Require().NoError(err)
+
+		mx, err := roleDriver.NewMutex("test-lock-key", logger)
+		suite.Require().NoError(err)
+
+		suite.Require().NoError(mx.Lock(ctx))
+		suite.Require().NoError(mx.Unlock())
+	})
+
+	suite.T().Run("should wait for a held lock to expire", func(t *testing.T) {
+		query := fmt.Sprintf("INSERT INTO %s (id, expireat) VALUES ($1, $2)", drivers.MutexTableName)
+		_, err := adminDriver.conn.ExecContext(ctx, query, "test-lock-key", time.Now().Add(3*time.Second).Unix())
+		suite.Require().NoError(err)
+
+		mx, err := roleDriver.NewMutex("test-lock-key", logger)
+		suite.Require().NoError(err)
+
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+
+		suite.Require().NoError(mx.Lock(ctx))
+		suite.Require().NoError(mx.Unlock())
 	})
 }
