@@ -12,6 +12,13 @@ import (
 	"github.com/mattermost/morph/drivers"
 )
 
+// Compile-time checks: morph.New only acquires the migration lock when the driver
+// satisfies drivers.Lockable, so a signature drift here would silently disable locking.
+var (
+	_ drivers.Lockable = (*Postgres)(nil)
+	_ drivers.Locker   = (*Mutex)(nil)
+)
+
 // Mutex is similar to sync.Mutex, except usable by morph to lock the db.
 //
 // Pick a unique name for each mutex your plugin requires.
@@ -34,7 +41,7 @@ type Mutex struct {
 // NewMutex creates a mutex with the given key name.
 //
 // returns error if key is empty.
-func (pg *Postgres) NewMutex(key string, logger drivers.Logger) (*Mutex, error) {
+func (pg *Postgres) NewMutex(key string, logger drivers.Logger) (drivers.Locker, error) {
 	key, err := drivers.MakeLockKey(key)
 	if err != nil {
 		return nil, err
