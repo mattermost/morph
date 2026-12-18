@@ -89,13 +89,6 @@ func (m *Mutex) tryLock(ctx context.Context) (bool, error) {
 		}
 		m.logger.Printf("Failed to release lock: %v", err2)
 
-		if errors.Is(err2, errLockNotExpired) {
-			// Another instance holds the lock. releaseLock can take it over once it
-			// expires, even if the INSERT can never succeed: don't wrap err, so that
-			// Lock keeps retrying.
-			return false, fmt.Errorf("failed to lock mutex: %v", err)
-		}
-
 		return false, fmt.Errorf("failed to lock mutex: %w", err)
 	}
 
@@ -106,10 +99,6 @@ func (m *Mutex) tryLock(ctx context.Context) (bool, error) {
 
 	return true, nil
 }
-
-// errLockNotExpired is returned by releaseLock when another instance holds an
-// unexpired lock.
-var errLockNotExpired = errors.New("could not release the lock")
 
 func (m *Mutex) releaseLock(ctx context.Context, t time.Time) error {
 	tx, err := m.conn.BeginTx(ctx, nil)
@@ -124,7 +113,7 @@ func (m *Mutex) releaseLock(ctx context.Context, t time.Time) error {
 	}
 
 	if t.Unix() < e {
-		return errLockNotExpired
+		return errors.New("could not release the lock")
 	}
 
 	query := fmt.Sprintf("UPDATE %s SET ExpireAt = ? WHERE Id = ?", drivers.MutexTableName)
@@ -195,7 +184,9 @@ func (m *Mutex) Lock(ctx context.Context) error {
 
 		ok, err := m.tryLock(ctx)
 		if isPermanentLockError(err) {
-			_ = m.conn.Close()
+			if closeErr := m.conn.Close(); closeErr != nil {
+				m.logger.Printf("failed to close connection: %v", closeErr)
+			}
 			return fmt.Errorf("failed to acquire lock %q: %w", m.key, err)
 		}
 		if err != nil || !ok {
