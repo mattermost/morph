@@ -86,9 +86,8 @@ func (m *Mutex) tryLock(ctx context.Context) (bool, error) {
 		err2 := m.releaseLock(ctx, now)
 		if err2 == nil { // lock has been released due to expiration
 			return true, nil
-		} else {
-			m.logger.Printf("Failed to release lock: %v", err2)
 		}
+		m.logger.Printf("Failed to release lock: %v", err2)
 
 		return false, fmt.Errorf("failed to lock mutex: %w", err)
 	}
@@ -184,6 +183,12 @@ func (m *Mutex) Lock(ctx context.Context) error {
 		}
 
 		ok, err := m.tryLock(ctx)
+		if isPermanentLockError(err) {
+			if closeErr := m.conn.Close(); closeErr != nil {
+				m.logger.Printf("failed to close connection: %v", closeErr)
+			}
+			return fmt.Errorf("failed to acquire lock %q: %w", m.key, err)
+		}
 		if err != nil || !ok {
 			m.logger.Printf("Failed to acquire lock. Trying again: %v\n", err)
 			waitInterval = drivers.NextWaitInterval(waitInterval, err)
@@ -240,6 +245,19 @@ func (m *Mutex) Unlock() error {
 	query := fmt.Sprintf("DELETE FROM %s WHERE id = $1", drivers.MutexTableName)
 	_, err := m.conn.ExecContext(context.Background(), query, m.key)
 	return err
+}
+
+// isPermanentLockError reports whether err means that the lock can never be
+// acquired, however long Lock retries: the database user may not write to the
+// lock table (class 42, e.g. 42501 insufficient_privilege). A read-only
+// database is not permanent: a standby can be promoted while Lock retries.
+func isPermanentLockError(err error) bool {
+	var pqErr *pq.Error
+	if !errors.As(err, &pqErr) {
+		return false
+	}
+
+	return pqErr.Code.Class() == "42"
 }
 
 func executeTx(tx *sql.Tx, query string, args ...interface{}) error {
