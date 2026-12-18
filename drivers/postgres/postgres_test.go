@@ -548,4 +548,26 @@ func (suite *PostgresTestSuite) TestLockWithoutInsertPrivilege() {
 		suite.Require().NoError(mx.Lock(ctx))
 		suite.Require().NoError(mx.Unlock())
 	})
+
+	suite.T().Run("should fail fast while another instance holds the lock", func(t *testing.T) {
+		query := fmt.Sprintf("INSERT INTO %s (id, expireat) VALUES ($1, $2)", drivers.MutexTableName)
+		_, err := adminDriver.conn.ExecContext(ctx, query, "test-lock-key", time.Now().Add(time.Hour).Unix())
+		suite.Require().NoError(err)
+		defer func() {
+			_, err := adminDriver.conn.ExecContext(ctx, fmt.Sprintf("DELETE FROM %s WHERE id = $1", drivers.MutexTableName), "test-lock-key")
+			suite.Require().NoError(err)
+		}()
+
+		mx, err := roleDriver.NewMutex("test-lock-key", logger)
+		suite.Require().NoError(err)
+
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+
+		err = mx.Lock(ctx)
+
+		var pqErr *pq.Error
+		suite.Require().True(errors.As(err, &pqErr), "Lock should return the database error: %v", err)
+		suite.Require().Equal(pq.ErrorCode("42501"), pqErr.Code)
+	})
 }
